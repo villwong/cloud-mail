@@ -12,6 +12,7 @@ jobs:
   Deploy-cloud-mail:
     name: 🏗️ Build and Deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     env:
       NAME: ${{ secrets.NAME || vars.NAME || 'cloud-mail' }}
@@ -54,6 +55,8 @@ jobs:
       - name: 📦 Install dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ./mail-worker
+        env:
+          PNPM_CONFIG_MINIMUM_RELEASE_AGE: "0"
 
       - name: 📡 Disable wrangler telemetry
         working-directory: ./mail-worker
