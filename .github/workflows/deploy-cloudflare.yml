@@ -79,6 +79,16 @@ jobs:
             echo "❌ ADMIN variable cannot be empty."
             exit 1
           fi
+
+          if [ -z "$CUSTOM_DOMAIN" ]; then
+            echo "❌ CUSTOM_DOMAIN variable cannot be empty."
+            exit 1
+          fi
+
+          if [ -z "$PASSWORD" ] || [ ${#PASSWORD} -lt 6 ]; then
+            echo "❌ PASSWORD secret must be set and at least 6 characters (admin initial password)."
+            exit 1
+          fi
           
           if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "❌ CLOUDFLARE_ACCOUNT_ID variable cannot be empty."
@@ -90,11 +100,8 @@ jobs:
             exit 1
           fi
           
-          if [ -z "$CUSTOM_DOMAIN" ]; then
-            echo "::warning:: CUSTOM_DOMAIN variable is not set."
-          fi
-          
           CONFIG_FILE="wrangler-action.toml"
+          export CONFIG_FILE
           
           if [ -z "$R2_BUCKET_NAME" ]; then
             sed -i '/\[\[r2_buckets\]\]/,/^$/d' "$CONFIG_FILE"
@@ -103,11 +110,11 @@ jobs:
           if [ -z "$PROJECT_LINK" ]; then
             sed -i '/^project_link = /d' "$CONFIG_FILE"
           fi
-          
+
           if [ -z "$CUSTOM_DOMAIN" ]; then
             sed -i '/\[\[routes\]\]/,/^$/d' "$CONFIG_FILE"
           fi
-          
+
           if [ -n "$EMAIL" ]; then
             cat >> "$CONFIG_FILE" <<'EOF'
 
@@ -116,20 +123,32 @@ jobs:
           EOF
           fi
 
-          sed -i "s|\${NAME}|${NAME}|g" "$CONFIG_FILE"
-          sed -i "s|\${CUSTOM_DOMAIN}|${CUSTOM_DOMAIN}|g" "$CONFIG_FILE"
-          sed -i "s|\"\${DOMAIN}\"|${DOMAIN}|g" "$CONFIG_FILE"
-          sed -i "s|\${ADMIN}|${ADMIN}|g" "$CONFIG_FILE"
-          sed -i "s|\${PASSWORD}|${PASSWORD}|g" "$CONFIG_FILE"
-          sed -i "s|\${JWT_SECRET}|${JWT_SECRET}|g" "$CONFIG_FILE"
-          sed -i "s|\${R2_BUCKET_NAME}|${R2_BUCKET_NAME}|g" "$CONFIG_FILE"
-          sed -i "s|\${PROJECT_LINK}|${PROJECT_LINK}|g" "$CONFIG_FILE"
-          sed -i "s|\${ANALYSIS_CACHE}|${ANALYSIS_CACHE}|g" "$CONFIG_FILE"
-          sed -i "s|\${AI_MODEL}|${AI_MODEL}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CLIENT_ID}|${LINUXDO_CLIENT_ID}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CLIENT_SECRET}|${LINUXDO_CLIENT_SECRET}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CALLBACK_URL}|${LINUXDO_CALLBACK_URL}|g" "$CONFIG_FILE"
-          
+          python3 - <<'PYEOF'
+          import os
+          path = os.environ["CONFIG_FILE"]
+          text = open(path).read()
+          values = {
+              "NAME": os.environ.get("NAME", ""),
+              "CUSTOM_DOMAIN": os.environ.get("CUSTOM_DOMAIN", ""),
+              "DOMAIN": os.environ.get("DOMAIN", ""),
+              "ADMIN": os.environ.get("ADMIN", ""),
+              "PASSWORD": os.environ.get("PASSWORD", ""),
+              "JWT_SECRET": os.environ.get("JWT_SECRET", ""),
+              "R2_BUCKET_NAME": os.environ.get("R2_BUCKET_NAME", ""),
+              "PROJECT_LINK": os.environ.get("PROJECT_LINK", ""),
+              "ANALYSIS_CACHE": os.environ.get("ANALYSIS_CACHE", ""),
+              "AI_MODEL": os.environ.get("AI_MODEL", ""),
+              "LINUXDO_CLIENT_ID": os.environ.get("LINUXDO_CLIENT_ID", ""),
+              "LINUXDO_CLIENT_SECRET": os.environ.get("LINUXDO_CLIENT_SECRET", ""),
+              "LINUXDO_CALLBACK_URL": os.environ.get("LINUXDO_CALLBACK_URL", ""),
+          }
+          for key, value in values.items():
+              if key == "DOMAIN":
+                  text = text.replace('"${DOMAIN}"', value)
+              text = text.replace("${" + key + "}", value)
+          open(path, "w").write(text)
+          PYEOF
+
           echo "✅ Environment setup completed."
 
       - name: ⚡ Set up KV database
@@ -213,13 +232,13 @@ jobs:
         working-directory: ./mail-worker
         run: |
           echo "🚀 Starting deployment..."
+          set +e
           pnpm wrangler deploy -c wrangler-action.toml 2>&1 \
             | tee deploy.log \
             | grep -v "https://.*\.workers\.dev" \
-            | sed -E 's/env\.domain .*/env.domain (***)/; s/env\.jwt_secret .*/env.jwt_secret (***)/' \
-            || true
-          
+            | sed -E 's/env\.(domain|jwt_secret|password|admin) .*/env.\1 (***)/'
           DEPLOY_EXIT_CODE=${PIPESTATUS[0]}
+          set -e
           if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
             exit 1
           fi
@@ -232,29 +251,3 @@ jobs:
           
           echo "worker_url=$WORKER_URL" >> $GITHUB_OUTPUT
           echo "✅ Setup completed."
-
-      - name: ♻️ Initialize database
-        run: |
-          echo "🛠️ Starting database initialization..."
-          sleep 15
-          
-          WORKER_URL="${CUSTOM_DOMAIN:+https://$CUSTOM_DOMAIN}"
-          WORKER_URL="${WORKER_URL:-${{ steps.deploy.outputs.worker_url }}}"
-          
-          if [ -z "$WORKER_URL" ]; then
-            echo "❌ Preview URL not available. Please set CUSTOM_DOMAIN."
-            exit 1
-          fi
-          
-          for ATTEMPT in 1 2 3 4 5 6 7 8; do
-            HTTP_CODE=$(curl -sS -L --max-time 20 -w "%{http_code}" -o response.txt "$WORKER_URL/api/init/${JWT_SECRET}?deploy=${GITHUB_RUN_ID}-${ATTEMPT}" || true)
-            RESPONSE_BODY=$(cat response.txt 2>/dev/null || true)
-            if [ "$HTTP_CODE" = "200" ] && [ "$RESPONSE_BODY" = "success" ]; then
-              echo "✅ Database initialization completed."
-              exit 0
-            fi
-            echo "Initialization not ready yet (attempt $ATTEMPT, HTTP $HTTP_CODE)."
-            sleep 15
-          done
-          echo "❌ Database initialization did not complete. Check the Worker deployment and domain."
-          exit 1
